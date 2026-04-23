@@ -87,6 +87,20 @@ class Preprocessor:
         # Cached item positions for features
         self.cached_treasures = set()  # Cached treasure positions (cleared when picked)
         self.cached_buffs = set()  # Cached buff positions (never cleared)
+        # Continuous position tracking
+        self.continuous_same_position_count = 0  # Track consecutive same positions
+        self.last_position = None  # Last position
+        # Collision direction tracking
+        self.collision_directions = set()  # Track directions that caused collisions
+        # Monster distance tracking
+        self.min_monster_distance = float('inf')  # Minimum distance to any monster
+        # Dead end exit blocked tracking
+        self.is_exit_blocked = False  # Whether dead end exit is blocked by monsters
+        self.monster_distance = float('inf')  # Distance to monster blocking exit
+        self.escape_direction = None  # Current escape direction
+        # Current state for agent access
+        self.monsters = []  # Current monsters in view
+        self.hero_pos = None  # Current hero position
 
     def _extract_item_features(self, items, hero_pos):
         """Extract features for items (buffs and treasures).
@@ -401,6 +415,35 @@ class Preprocessor:
         
         return False, None
     
+    def _is_exit_blocked_by_monster(self, hero_pos, escape_dir, monsters):
+        """Check if the exit of a dead end is blocked by monsters.
+
+        检查死胡同的出口是否被怪物堵住。
+        Returns True if exit is blocked, and the distance to the closest monster.
+        """
+        if not escape_dir or not monsters:
+            return False, float('inf')
+        
+        # Calculate exit position
+        exit_pos = {
+            "x": hero_pos["x"] + escape_dir[0] * 2,  # Look 2 steps ahead
+            "z": hero_pos["z"] + escape_dir[1] * 2
+        }
+        
+        min_distance = float('inf')
+        for monster in monsters:
+            if monster.get("is_in_view", 0):
+                m_pos = monster["pos"]
+                distance = np.sqrt(
+                    (exit_pos["x"] - m_pos["x"]) ** 2 + 
+                    (exit_pos["z"] - m_pos["z"]) ** 2
+                )
+                if distance < min_distance:
+                    min_distance = distance
+        
+        # Consider exit blocked if monster is within 5 grid units
+        return min_distance < 5.0, min_distance
+    
     def _find_escape_direction(self, hero_pos, map_info, preferred_direction=None):
         """Find escape direction when stuck.
 
@@ -466,9 +509,12 @@ class Preprocessor:
         self.step_no = observation["step_no"]
         self.max_step = env_info.get("max_step", 200)
 
-        # Hero self features (4D) / 英雄自身特征
+        # Hero features (4D) / 英雄特征
         hero = frame_state["heroes"]
         hero_pos = hero["pos"]
+        
+        # Update current state for agent access
+        self.hero_pos = hero_pos
         # Use relative coordinates centered at 64,64
         hero_x_rel = (hero_pos["x"] - 64) / 64  # Range: [-1, 1]
         hero_z_rel = (hero_pos["z"] - 64) / 64  # Range: [-1, 1]
@@ -479,7 +525,11 @@ class Preprocessor:
 
         # Monster features (5D x 2) / 怪物特征
         monsters = frame_state.get("monsters", [])
+        # Update current state for agent access
+        self.monsters = monsters
         monster_feats = []
+        # Calculate minimum monster distance
+        self.min_monster_distance = float('inf')
         for i in range(2):
             if i < len(monsters):
                 m = monsters[i]
@@ -494,6 +544,10 @@ class Preprocessor:
                     raw_dist = np.sqrt((hero_pos["x"] - m_pos["x"]) ** 2 + (hero_pos["z"] - m_pos["z"]) ** 2)
                     dist_norm = _norm(raw_dist, MAP_SIZE * 1.41)
                     
+                    # Update minimum monster distance
+                    if raw_dist < self.min_monster_distance:
+                        self.min_monster_distance = raw_dist
+                    
                     # Direction to monster
                     dir_x, dir_y = _calculate_direction(hero_pos, m_pos)
                 else:
@@ -504,9 +558,13 @@ class Preprocessor:
                     dir_x, dir_y = 0.0, 0.0
                 monster_feats.append(
                     np.array([is_in_view, m_x_norm, m_z_norm, m_speed_norm, dist_norm, dir_x, dir_y], dtype=np.float32)
-                )
+                    )
             else:
                 monster_feats.append(np.zeros(7, dtype=np.float32))
+        
+        # If no monsters in view, set to a large value
+        if self.min_monster_distance == float('inf'):
+            self.min_monster_distance = 999.0
 
         # Item features (7D x 2) / 物品特征
         organs = frame_state.get("organs", [])
@@ -552,8 +610,14 @@ class Preprocessor:
         
         # Dead end detection / 死胡同检测
         is_dead_end, escape_dir = self._detect_dead_end(hero_pos, map_info)
+        is_exit_blocked = False
+        monster_distance = float('inf')
+        escape_direction = None
+        
         if is_dead_end:
             self.stuck_count += 1
+            # Check if exit is blocked by monsters
+            is_exit_blocked, monster_distance = self._is_exit_blocked_by_monster(hero_pos, escape_dir, monsters)
             # Find escape direction
             escape_direction = self._find_escape_direction(hero_pos, map_info)
         else:
@@ -561,6 +625,11 @@ class Preprocessor:
             escape_direction = None
             # Save current position as safe
             self.last_safe_position = hero_pos.copy()
+        
+        # Update attributes for agent access
+        self.is_exit_blocked = is_exit_blocked
+        self.monster_distance = monster_distance
+        self.escape_direction = escape_direction
 
         # Local map features (441D for 21x21) / 局部地图特征
         # Use BFS distance features instead of raw map
@@ -684,6 +753,12 @@ class Preprocessor:
             elif dz < 0:
                 escape_feat[3] = 1.0  # Down
         
+        # Dead end exit blocked feature / 死胡同出口被堵住特征
+        dead_end_blocked_feat = np.array([
+            1.0 if is_exit_blocked else 0.0,
+            _norm(monster_distance, 10.0) if is_exit_blocked else 0.0
+        ], dtype=np.float32)
+        
         # Unreachable item features / 不可达物品特征
         # Direction features (4D) / 方向特征
         unreachable_dir_feat = np.zeros(4, dtype=np.float32)
@@ -741,26 +816,27 @@ class Preprocessor:
         feature = np.concatenate(
             [
                 hero_feat,
-                monster_feats[0],
-                monster_feats[1],
-                buff_feat,
-                treasure_feat,
-                map_feat,
-                wall_feat,
-                flash_feat,
-                action_history,
-                exploration_feat,
-                np.array(legal_action, dtype=np.float32),
-                progress_feat,
-                monster_behavior_feat,
-                path_utility_feat,
-                item_value_feat,
-                escape_feat,
-                unreachable_dir_feat,
-                unreachable_dist_feat,
-                ten_step_position_feat,  # 添加10步之前的位置特征
-                cached_items_feat,  # 添加缓存物品特征
-            ]
+            monster_feats[0],
+            monster_feats[1],
+            buff_feat,
+            treasure_feat,
+            map_feat,
+            wall_feat,
+            flash_feat,
+            action_history,
+            exploration_feat,
+            np.array(legal_action, dtype=np.float32),
+            progress_feat,
+            monster_behavior_feat,
+            path_utility_feat,
+            item_value_feat,
+            escape_feat,
+            dead_end_blocked_feat,  # 添加死胡同出口被堵住特征
+            unreachable_dir_feat,
+            unreachable_dist_feat,
+            ten_step_position_feat,  # 添加10步之前的位置特征
+            cached_items_feat,  # 添加缓存物品特征
+        ]
         )
 
         # Step reward / 即时奖励
@@ -780,7 +856,7 @@ class Preprocessor:
                 (hero_pos["z"] - self.last_position["z"]) ** 2
             )
             if move_dist > 0.1:
-                move_reward = 0.02  # Increased to encourage more movement
+                move_reward = 0.05  # Increased to encourage more movement
 
         # Direction-based reward shaping / 基于方向的奖励塑形
         direction_reward = 0.0
@@ -946,11 +1022,28 @@ class Preprocessor:
 
         # Anti-grinding reward / 防磨蹭奖励
         anti_grinding_penalty = 0.0
-        # Update position history
+        # Update position history for anti-grinding
         self.position_history.append((hero_pos["x"], hero_pos["z"]))
         # Keep only last 10 positions
         if len(self.position_history) > 10:
             self.position_history.pop(0)
+        
+        # Track continuous same positions
+        current_pos = (hero_pos["x"], hero_pos["z"])
+        if self.last_position == current_pos:
+            self.continuous_same_position_count += 1
+        else:
+            self.continuous_same_position_count = 0
+        self.last_position = current_pos
+        
+        # Track collision directions
+        # Check if the agent is colliding with a wall
+        # This is a simplified check - in practice, we'd need to analyze the map
+        # For now, we'll track directions that result in no movement
+        if self.continuous_same_position_count > 0 and self.last_action != -1:
+            # Convert last action to direction
+            direction = self.last_action % 8  # 0-7 are movement directions
+            self.collision_directions.add(direction)
         # Check if we have at least 10 positions
         if len(self.position_history) == 10:
             # Calculate distance between current position and position 10 steps ago
@@ -961,7 +1054,7 @@ class Preprocessor:
                 (current_pos[1] - ten_steps_ago_pos[1]) ** 2
             )
             if dist < 5.0:
-                anti_grinding_penalty -= 0.1  # 防磨蹭惩罚
+                anti_grinding_penalty -= 0.2  # 防磨蹭惩罚（增加到0.2）
 
         # Flash usage reward / 闪现使用奖励
         flash_reward = 0.0

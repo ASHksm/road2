@@ -81,6 +81,163 @@ class Agent(BaseAgent):
         # 递减闪现冷却
         if self.flash_cooldown > 0:
             self.flash_cooldown -= 1
+        
+        # Check for continuous same position (stuck agent)
+        if hasattr(self.preprocessor, 'continuous_same_position_count') and \
+           self.preprocessor.continuous_same_position_count >= 5:
+            # Agent is stuck, force a random turn
+            legal_actions = []
+            for i in range(8):  # Only consider movement directions (0-7)
+                if i < len(legal_action) and legal_action[i] == 1:
+                    # Check if this direction is in collision directions
+                    collision_dirs = getattr(self.preprocessor, 'collision_directions', set())
+                    if i not in collision_dirs:
+                        legal_actions.append(i)
+            
+            if legal_actions:
+                # Randomly choose from legal actions that are not collision directions
+                action = np.random.choice(legal_actions)
+                # Return ActData object for consistency
+                return [
+                    ActData(
+                        action=[action],
+                        d_action=[action],
+                        prob=[1.0 if i == action else 0.0 for i in range(len(legal_action))],
+                        value=0.0,
+                    )
+                ]
+            elif [i for i, val in enumerate(legal_action) if val == 1 and i < 8]:
+                # Fallback: choose any legal movement action
+                legal_movements = [i for i, val in enumerate(legal_action) if val == 1 and i < 8]
+                action = np.random.choice(legal_movements)
+                # Return ActData object for consistency
+                return [
+                    ActData(
+                        action=[action],
+                        d_action=[action],
+                        prob=[1.0 if i == action else 0.0 for i in range(len(legal_action))],
+                        value=0.0,
+                    )
+                ]
+        
+        # Check for dead end with blocked exit by monster
+        # If in dead end, exit blocked, has flash, and monster distance < 5, use flash
+        if hasattr(self.preprocessor, 'is_exit_blocked') and \
+           self.preprocessor.is_exit_blocked and \
+           self.flash_cooldown == 0 and \
+           hasattr(self.preprocessor, 'monster_distance') and \
+           self.preprocessor.monster_distance < 5.0:
+            # Force flash action in the escape direction
+            # Convert escape direction to flash action
+            if hasattr(self.preprocessor, 'escape_direction') and self.preprocessor.escape_direction:
+                dx, dz = self.preprocessor.escape_direction
+                # Map direction to action (8-15 are flash actions)
+                if dx == 1 and dz == 0:
+                    flash_action = 8  # Right
+                elif dx == -1 and dz == 0:
+                    flash_action = 12  # Left
+                elif dx == 0 and dz == 1:
+                    flash_action = 10  # Up
+                elif dx == 0 and dz == -1:
+                    flash_action = 14  # Down
+                elif dx == 1 and dz == 1:
+                    flash_action = 9  # Up-right
+                elif dx == -1 and dz == 1:
+                    flash_action = 11  # Up-left
+                elif dx == 1 and dz == -1:
+                    flash_action = 15  # Down-right
+                elif dx == -1 and dz == -1:
+                    flash_action = 13  # Down-left
+                else:
+                    # Fallback: choose any available flash action
+                    flash_actions = [i for i in range(8, min(16, len(legal_action))) if legal_action[i] == 1]
+                    if flash_actions:
+                        flash_action = np.random.choice(flash_actions)
+                    else:
+                        # No flash actions available, continue with normal prediction
+                        pass
+                
+                # Check if flash action is legal
+                if 'flash_action' in locals() and flash_action < len(legal_action) and legal_action[flash_action] == 1:
+                    # Return ActData object for consistency
+                    return [
+                        ActData(
+                            action=[flash_action],
+                            d_action=[flash_action],
+                            prob=[1.0 if i == flash_action else 0.0 for i in range(len(legal_action))],
+                            value=0.0,
+                        )
+                    ]
+        
+        # Check for dead end with blocked exit by monster - no flash available
+        # If in dead end, exit blocked, no flash, move opposite to monster direction
+        if hasattr(self.preprocessor, 'is_exit_blocked') and \
+           self.preprocessor.is_exit_blocked and \
+           self.flash_cooldown > 0:
+            # Calculate opposite direction of monster
+            if hasattr(self.preprocessor, 'monsters') and self.preprocessor.monsters:
+                # Find closest monster
+                closest_monster = None
+                min_distance = float('inf')
+                for monster in self.preprocessor.monsters:
+                    if monster.get("is_in_view", 0):
+                        m_pos = monster["pos"]
+                        if hasattr(self.preprocessor, 'hero_pos'):
+                            hero_pos = self.preprocessor.hero_pos
+                            distance = np.sqrt(
+                                (hero_pos["x"] - m_pos["x"]) ** 2 + 
+                                (hero_pos["z"] - m_pos["z"]) ** 2
+                            )
+                            if distance < min_distance:
+                                min_distance = distance
+                                closest_monster = monster
+                
+                if closest_monster and hasattr(self.preprocessor, 'hero_pos'):
+                    hero_pos = self.preprocessor.hero_pos
+                    m_pos = closest_monster["pos"]
+                    # Calculate direction from hero to monster
+                    dx = m_pos["x"] - hero_pos["x"]
+                    dz = m_pos["z"] - hero_pos["z"]
+                    
+                    # Calculate opposite direction
+                    if abs(dx) > abs(dz):
+                        # Move horizontally opposite
+                        if dx > 0:
+                            opposite_dir = 4  # Left
+                        else:
+                            opposite_dir = 0  # Right
+                    else:
+                        # Move vertically opposite
+                        if dz > 0:
+                            opposite_dir = 6  # Down
+                        else:
+                            opposite_dir = 2  # Up
+                    
+                    # Check if opposite direction is legal
+                    if opposite_dir < len(legal_action) and legal_action[opposite_dir] == 1:
+                        # Return ActData object for consistency
+                        return [
+                            ActData(
+                                action=[opposite_dir],
+                                d_action=[opposite_dir],
+                                prob=[1.0 if i == opposite_dir else 0.0 for i in range(len(legal_action))],
+                                value=0.0,
+                            )
+                        ]
+                    else:
+                        # Fallback: choose any legal movement action
+                        legal_movements = [i for i, val in enumerate(legal_action) if val == 1 and i < 8]
+                        if legal_movements:
+                            action = np.random.choice(legal_movements)
+                            # Return ActData object for consistency
+                            return [
+                                ActData(
+                                    action=[action],
+                                    d_action=[action],
+                                    prob=[1.0 if i == action else 0.0 for i in range(len(legal_action))],
+                                    value=0.0,
+                                )
+                            ]
 
         logits, value, prob = self._run_model(feature, legal_action)
 
@@ -88,8 +245,15 @@ class Agent(BaseAgent):
         action_num = len(prob)
         
         # 对于闪现动作（8-15），如果冷却未结束，将概率设为0
+        # 同时，只有当怪物距离小于7格时才允许使用闪现
+        monster_distance = float('inf')
+        # 尝试获取怪物距离信息（这里需要根据实际特征结构调整）
+        # 假设特征中包含怪物距离信息
+        if hasattr(self.preprocessor, 'min_monster_distance'):
+            monster_distance = self.preprocessor.min_monster_distance
+        
         for i in range(8, min(16, action_num)):
-            if self.flash_cooldown > 0:
+            if self.flash_cooldown > 0 or monster_distance >= 7.0:
                 prob[i] = 0.0
 
         # 重新归一化概率
@@ -372,9 +536,16 @@ class Agent(BaseAgent):
 
         解包 ActData 为 int 动作并记录 last_action。
         """
-        action = act_data.action if is_stochastic else act_data.d_action
-        self.last_action = int(action[0])
-        return int(action[0])
+        if isinstance(act_data, int):
+            # Direct integer action
+            action = act_data
+        else:
+            # ActData object
+            action = act_data.action if is_stochastic else act_data.d_action
+            if isinstance(action, (list, np.ndarray)) and len(action) > 0:
+                action = action[0]
+        self.last_action = int(action)
+        return int(action)
 
     def _run_model(self, feature, legal_action):
         """Run model inference, return logits, value, prob.

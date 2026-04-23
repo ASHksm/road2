@@ -31,6 +31,7 @@ class Config:
         4,      # Path utility features
         2,      # Item value features
         4,      # Escape direction features
+        2,      # Dead end exit blocked features
         4,      # Unreachable item direction features
         2,      # Unreachable item distance features
         2,      # 10-step position feature  # 新增
